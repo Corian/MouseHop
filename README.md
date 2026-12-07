@@ -16,8 +16,10 @@ On first launch, macOS asks for **Accessibility** access. Turn it on under Syste
 Privacy & Security › Accessibility. Without it the pointer still moves, but windows on the
 other display may not get focus. "Launch at login" is in the menu bar menu (macOS 13+).
 
-> After a rebuild, macOS sees a new binary. Remove MouseHop from the Accessibility list and
-> add it again, or focusing stops working.
+`build.sh` signs the app with a self-signed certificate it makes on the first build (kept in
+its own keychain, `~/Library/Keychains/MouseHop-signing.keychain-db`), so Accessibility access
+carries over when you rebuild. If you delete that keychain, the next build makes a new
+certificate: remove MouseHop from the Accessibility list and add it again once.
 
 ## Shortcuts
 

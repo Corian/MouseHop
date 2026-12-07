@@ -35,6 +35,8 @@ struct Shortcut: Codable {
         if modifiers & UInt32(optionKey)  != 0 { s += "⌥" }
         if modifiers & UInt32(shiftKey)   != 0 { s += "⇧" }
         if modifiers & UInt32(cmdKey)     != 0 { s += "⌘" }
+        // Keypad digits type the same character as number-row digits, so name them.
+        if let digit = keypadDigits.firstIndex(of: Int(keyCode)) { return s + "Keypad \(digit)" }
         return s + key
     }
 

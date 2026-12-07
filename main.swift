@@ -39,8 +39,23 @@ struct Shortcut: Codable {
     }
 
     func sameCombo(as other: Shortcut) -> Bool {
-        keyCode == other.keyCode && modifiers == other.modifiers
+        digitTwin(keyCode).min()! == digitTwin(other.keyCode).min()! && modifiers == other.modifiers
     }
+}
+
+/// Number-row digits and keypad digits are different key codes, and some keyboards (or
+/// keyboard remaps) send keypad codes from the number row. Each digit shortcut is registered
+/// for both, so ⌘1 works the same on every keyboard. Returns [code] for non-digit keys.
+let numberRowDigits = [kVK_ANSI_0, kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3, kVK_ANSI_4,
+                       kVK_ANSI_5, kVK_ANSI_6, kVK_ANSI_7, kVK_ANSI_8, kVK_ANSI_9]
+let keypadDigits = [kVK_ANSI_Keypad0, kVK_ANSI_Keypad1, kVK_ANSI_Keypad2, kVK_ANSI_Keypad3,
+                    kVK_ANSI_Keypad4, kVK_ANSI_Keypad5, kVK_ANSI_Keypad6, kVK_ANSI_Keypad7,
+                    kVK_ANSI_Keypad8, kVK_ANSI_Keypad9]
+
+func digitTwin(_ code: UInt32) -> [UInt32] {
+    if let i = numberRowDigits.firstIndex(of: Int(code)) { return [code, UInt32(keypadDigits[i])] }
+    if let i = keypadDigits.firstIndex(of: Int(code)) { return [UInt32(numberRowDigits[i]), code] }
+    return [code]
 }
 
 enum ActionGroup: CaseIterable {
@@ -226,12 +241,22 @@ final class HotKeyManager {
         for (index, action) in hotKeyActions.enumerated() {
             guard let shortcut = ShortcutStore.shared.shortcuts[action.id] else { continue }
             let id = UInt32(index + 1)
-            var ref: EventHotKeyRef?
             let hotKeyID = EventHotKeyID(signature: OSType(0x4D48_4F50), id: id) // 'MHOP'
-            let status = RegisterEventHotKey(shortcut.keyCode, shortcut.modifiers, hotKeyID,
-                                             GetApplicationEventTarget(), 0, &ref)
-            if status == noErr, let ref = ref {
-                refs.append(ref)
+            var registered = false
+            var status: OSStatus = noErr
+            // A digit is registered as both its number-row and keypad key (see digitTwin).
+            for code in digitTwin(shortcut.keyCode) {
+                var ref: EventHotKeyRef?
+                let s = RegisterEventHotKey(code, shortcut.modifiers, hotKeyID,
+                                            GetApplicationEventTarget(), 0, &ref)
+                if s == noErr, let ref = ref {
+                    refs.append(ref)
+                    registered = true
+                } else if code == shortcut.keyCode {
+                    status = s
+                }
+            }
+            if registered {
                 handlers[id] = action.perform
             } else {
                 failed.insert(action.id)

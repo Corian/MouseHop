@@ -60,3 +60,5 @@ To change the keys, open **Shortcuts…** from the MouseHop menu bar icon (⌘, 
 open). Click a shortcut, then press the new keys. Esc cancels, Delete clears, and **Reset to
 Defaults** restores the table above. Changes take effect right away and are saved. A ⚠︎ next to
 a shortcut means it couldn't be registered, usually because something else is using it.
+A digit shortcut works from both the number row and the numeric keypad, because some keyboards
+send keypad codes from their number row.

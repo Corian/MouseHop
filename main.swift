@@ -1,7 +1,7 @@
 // MouseHop — keyboard shortcuts that move the mouse pointer AND window focus between displays.
 // A small replacement for CatchMouse that runs on Apple Silicon and Intel.
 //
-// Default shortcuts (change them any time from the menu bar: MouseHop › Shortcuts…):
+// Default shortcuts (change them any time from the menu bar: MouseHop › Settings…):
 //   ⌃⌥⌘1 … ⌃⌥⌘9     jump to display 1…9 (numbered left to right)
 //   ⌃⌥⌘→ / ⌃⌥⌘←     jump to next / previous display
 //   ⌃⌥⌘↓            leave a full-screen app for the nearest desktop on the pointer's display
@@ -9,9 +9,12 @@
 //   ⌃⌥⇧⌘→ / ⌃⌥⇧⌘←   move the focused window to the next / previous display
 //
 // Behaviour on a jump:
-//   1. The pointer moves to the centre of the target display.
-//   2. The frontmost window on that display is focused.
-//   3. Optionally ("Click after jumping"), one left click is made there once the
+//   1. The pointer moves to the target display: its centre by default, or (in Settings) where
+//      it last was on that display, or the centre of the window that gets focus.
+//   2. The frontmost window on that display is focused. With no window there, Finder is, so
+//      typing doesn't keep going to an app on the other display.
+//   3. Optionally, a ring briefly highlights the pointer.
+//   4. Optionally ("Click after jumping"), one left click is made there once the
 //      shortcut's modifier keys are released.
 //
 // Moving a window keeps its relative position. A window that fills its display fills the new
@@ -100,9 +103,36 @@ let hotKeyActions: [HotKeyAction] =
 
 // MARK: - Preferences
 
+/// Where the pointer goes when jumping to a display.
+enum PointerLanding: String, CaseIterable {
+    case center, lastPosition, window
+
+    var title: String {
+        switch self {
+        case .center:       return "Center of the display"
+        case .lastPosition: return "Where it last was on that display"
+        case .window:       return "Center of the window that gets focus"
+        }
+    }
+}
+
 enum Prefs {
     private static let clickKey = "clickAfterJump"
     private static let backfillKey = "fullScreenBackfill"
+    private static let landingKey = "pointerLanding"
+    private static let highlightKey = "highlightPointer"
+
+    /// Where the pointer goes on a jump. Center of the display by default.
+    static var pointerLanding: PointerLanding {
+        get { UserDefaults.standard.string(forKey: landingKey).flatMap(PointerLanding.init) ?? .center }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: landingKey) }
+    }
+
+    /// Briefly draw a ring around the pointer after a jump. Off by default.
+    static var highlightPointer: Bool {
+        get { UserDefaults.standard.bool(forKey: highlightKey) }
+        set { UserDefaults.standard.set(newValue, forKey: highlightKey) }
+    }
 
     /// After a jump, make one left click at the pointer's new position.
     static var clickAfterJump: Bool {
@@ -297,6 +327,7 @@ func cursorLocation() -> CGPoint {
 func center(of r: CGRect) -> CGPoint { CGPoint(x: r.midX, y: r.midY) }
 
 struct WindowInfo {
+    let id: CGWindowID
     let pid: pid_t
     let bounds: CGRect
 }
@@ -309,11 +340,12 @@ func onScreenWindows() -> [WindowInfo] {
     return list.compactMap { info in
         guard (info[kCGWindowLayer as String] as? Int) == 0,
               let pid = info[kCGWindowOwnerPID as String] as? pid_t, pid != myPID,
+              let id = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
               let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
               let bounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
               bounds.width > 40, bounds.height > 40 else { return nil }
         if let alpha = info[kCGWindowAlpha as String] as? Double, alpha == 0 { return nil }
-        return WindowInfo(pid: pid, bounds: bounds)
+        return WindowInfo(id: id, pid: pid, bounds: bounds)
     }
 }
 
@@ -345,7 +377,10 @@ func focus(_ window: WindowInfo) {
     var value: CFTypeRef?
     if AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &value) == .success,
        let axWindows = value as? [AXUIElement],
-       let match = axWindows.first(where: { axFrame($0).map { roughlyEqual($0, window.bounds) } ?? false }) {
+       // Match by window ID. Two windows of one app can share a frame (stacked windows), so the
+       // frame is only a fallback for when the window ID lookup is unavailable.
+       let match = axWindows.first(where: { Spaces.windowID(of: $0) == window.id })
+           ?? axWindows.first(where: { axFrame($0).map { roughlyEqual($0, window.bounds) } ?? false }) {
         AXUIElementSetAttributeValue(match, kAXMainAttribute as CFString, kCFBooleanTrue)
         AXUIElementPerformAction(match, kAXRaiseAction as CFString)
     }
@@ -403,6 +438,15 @@ func clickWhenModifiersReleased(at point: CGPoint) {
 
 // MARK: - Jumping
 
+/// Makes Finder (the desktop) the active app, so typing no longer goes to an app on another display.
+func focusDesktop() {
+    guard let finder = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first
+    else { return }
+    AXUIElementSetAttributeValue(AXUIElementCreateApplication(finder.processIdentifier),
+                                 kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+    finder.activate(options: [])
+}
+
 func jump(to target: CGDirectDisplayID) {
     let targetBounds = CGDisplayBounds(target)
     let windows = onScreenWindows()
@@ -410,10 +454,160 @@ func jump(to target: CGDirectDisplayID) {
     let frontmost = windows.first { targetBounds.contains(center(of: $0.bounds)) }
         ?? windows.first { $0.bounds.intersects(targetBounds) }
 
-    let point = center(of: targetBounds)
+    PointerMemory.shared.recordCurrentPosition()
+    var point = center(of: targetBounds)
+    switch Prefs.pointerLanding {
+    case .center:
+        break
+    case .lastPosition:
+        if let last = PointerMemory.shared.lastPosition(on: target) { point = last }
+    case .window:
+        if let w = frontmost, targetBounds.contains(center(of: w.bounds)) { point = center(of: w.bounds) }
+    }
     moveCursor(to: point)
-    if let w = frontmost { focus(w) }
+    if let w = frontmost {
+        focus(w)
+    } else {
+        focusDesktop()   // nothing to focus there; don't leave typing going to the other display
+    }
+    if Prefs.highlightPointer { PointerHighlight.show(at: point) }
     if Prefs.clickAfterJump { clickWhenModifiersReleased(at: point) }
+}
+
+// MARK: - Pointer position memory
+
+/// Remembers where the pointer last was on each display, for "Where it last was on that display".
+final class PointerMemory {
+    static let shared = PointerMemory()
+    private var positions: [CGDirectDisplayID: CGPoint] = [:]
+    private var monitor: Any?
+
+    /// Watches pointer movement only while the option that needs it is on.
+    func update() {
+        if Prefs.pointerLanding == .lastPosition {
+            guard monitor == nil else { return }
+            monitor = NSEvent.addGlobalMonitorForEvents(
+                matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
+            ) { [weak self] _ in self?.recordCurrentPosition() }
+        } else {
+            if let monitor = monitor { NSEvent.removeMonitor(monitor) }
+            monitor = nil
+            positions.removeAll()
+        }
+    }
+
+    func recordCurrentPosition() {
+        guard monitor != nil else { return }
+        let here = cursorLocation()
+        if let display = sortedDisplays().first(where: { CGDisplayBounds($0).contains(here) }) {
+            positions[display] = here
+        }
+    }
+
+    func lastPosition(on display: CGDirectDisplayID) -> CGPoint? {
+        guard let p = positions[display], CGDisplayBounds(display).contains(p) else { return nil }
+        return p
+    }
+}
+
+// MARK: - On-screen overlays
+
+/// Converts a point in global top-left-origin coordinates to Cocoa's bottom-left origin.
+func cocoaPoint(_ p: CGPoint) -> NSPoint {
+    NSPoint(x: p.x, y: (NSScreen.screens.first?.frame.maxY ?? 0) - p.y)
+}
+
+/// A borderless, click-through window that floats above everything, on every Space.
+func overlayWindow(frame: NSRect) -> NSWindow {
+    let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+    window.isOpaque = false
+    window.backgroundColor = .clear
+    window.hasShadow = false
+    window.ignoresMouseEvents = true
+    window.level = .screenSaver
+    window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+    window.isReleasedWhenClosed = false
+    return window
+}
+
+/// Shows `window`, then fades it out after `duration` seconds.
+func flash(_ window: NSWindow, for duration: TimeInterval, fade: TimeInterval = 0.35) {
+    window.alphaValue = 1
+    window.orderFrontRegardless()
+    DispatchQueue.main.asyncAfter(deadline: .now() + duration) {
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = fade
+            window.animator().alphaValue = 0
+        }, completionHandler: { window.orderOut(nil) })
+    }
+}
+
+/// A ring that shrinks onto the pointer and fades, so it's easy to spot after a jump.
+enum PointerHighlight {
+    private static var window: NSWindow?
+
+    static func show(at point: CGPoint) {
+        let size: CGFloat = 160
+        let c = cocoaPoint(point)
+        let frame = NSRect(x: c.x - size / 2, y: c.y - size / 2, width: size, height: size)
+        window?.orderOut(nil)
+        let w = overlayWindow(frame: frame)
+        let view = NSView(frame: NSRect(origin: .zero, size: frame.size))
+        view.wantsLayer = true
+        let ring = CAShapeLayer()
+        ring.frame = view.bounds
+        ring.path = CGPath(ellipseIn: view.bounds.insetBy(dx: 6, dy: 6), transform: nil)
+        ring.fillColor = NSColor.controlAccentColor.withAlphaComponent(0.15).cgColor
+        ring.strokeColor = NSColor.controlAccentColor.cgColor
+        ring.lineWidth = 5
+        view.layer?.addSublayer(ring)
+        w.contentView = view
+        window = w
+
+        let shrink = CABasicAnimation(keyPath: "transform.scale")
+        shrink.fromValue = 1
+        shrink.toValue = 0.25
+        shrink.duration = 0.45
+        shrink.timingFunction = CAMediaTimingFunction(name: .easeIn)
+        ring.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+        ring.position = CGPoint(x: view.bounds.midX, y: view.bounds.midY)
+        ring.transform = CATransform3DMakeScale(0.25, 0.25, 1)
+        ring.add(shrink, forKey: "shrink")
+        flash(w, for: 0.35, fade: 0.2)
+    }
+}
+
+/// Shows each display's number (as the shortcuts use it) in the middle of that display.
+enum DisplayIdentifier {
+    private static var windows: [NSWindow] = []
+
+    static func show() {
+        windows.forEach { $0.orderOut(nil) }
+        windows = sortedDisplays().enumerated().map { i, display in
+            let b = CGDisplayBounds(display)
+            let size = NSSize(width: 220, height: 220)
+            let c = cocoaPoint(center(of: b))
+            let w = overlayWindow(frame: NSRect(x: c.x - size.width / 2, y: c.y - size.height / 2,
+                                                width: size.width, height: size.height))
+            let box = NSVisualEffectView(frame: NSRect(origin: .zero, size: size))
+            box.material = .hudWindow
+            box.state = .active
+            box.wantsLayer = true
+            box.layer?.cornerRadius = 28
+            box.layer?.masksToBounds = true
+            let label = NSTextField(labelWithString: "\(i + 1)")
+            label.font = .systemFont(ofSize: 130, weight: .semibold)
+            label.textColor = .labelColor
+            label.alignment = .center
+            label.sizeToFit()
+            label.frame.origin = NSPoint(x: (size.width - label.frame.width) / 2,
+                                         y: (size.height - label.frame.height) / 2)
+            box.addSubview(label)
+            w.contentView = box
+            flash(w, for: 1.5)
+            return w
+        }
+    }
 }
 
 func jump(toIndex index: Int) {
@@ -888,17 +1082,19 @@ final class ShortcutRecorder: NSButton {
     }
 }
 
-// MARK: - Shortcuts window
+// MARK: - Settings window
 
 final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private var recorders: [ShortcutRecorder] = []
     private var clickCheckbox: NSButton!
     private var backfillCheckbox: NSButton!
+    private var highlightCheckbox: NSButton!
+    private var landingPopup: NSPopUpButton!
 
     convenience init() {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 840, height: 400),
                               styleMask: [.titled, .closable], backing: .buffered, defer: false)
-        window.title = "MouseHop Shortcuts"
+        window.title = "MouseHop Settings"
         window.isReleasedWhenClosed = false
         self.init(window: window)
         window.delegate = self
@@ -939,6 +1135,16 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         columns.alignment = .top
         columns.spacing = 30
 
+        landingPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+        landingPopup.addItems(withTitles: PointerLanding.allCases.map(\.title))
+        landingPopup.target = self
+        landingPopup.action = #selector(changeLanding(_:))
+        let landingRow = NSStackView(views: [
+            NSTextField(labelWithString: "After a jump, put the pointer at:"), landingPopup,
+        ])
+        landingRow.spacing = 8
+        highlightCheckbox = NSButton(checkboxWithTitle: "Highlight the pointer after a jump",
+                                     target: self, action: #selector(toggleHighlight(_:)))
         clickCheckbox = NSButton(checkboxWithTitle: "Click after jumping to a display",
                                  target: self, action: #selector(toggleClick(_:)))
         backfillCheckbox = NSButton(
@@ -948,7 +1154,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         let help = NSTextField(wrappingLabelWithString:
             "Click a shortcut, then press the new keys. It needs ⌘, ⌥ or ⌃ (function keys work alone). " +
             "Esc cancels, Delete clears. Displays are numbered left to right. " +
-            "The click happens at the centre of the display once you let go of the modifier keys. " +
+            "The click happens where the pointer lands, once you let go of the modifier keys. " +
             "Moving a full-screen window takes a moment while it leaves and re-enters full screen.")
         help.textColor = .secondaryLabelColor
         help.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
@@ -957,7 +1163,12 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         let reset = NSButton(title: "Reset to Defaults", target: self, action: #selector(resetDefaults))
         reset.bezelStyle = .rounded
 
-        let stack = NSStackView(views: [columns, clickCheckbox, backfillCheckbox, help, reset])
+        let options = NSStackView(views: [landingRow, highlightCheckbox, clickCheckbox, backfillCheckbox])
+        options.orientation = .vertical
+        options.alignment = .leading
+        options.spacing = 8
+
+        let stack = NSStackView(views: [columns, options, help, reset])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 14
@@ -980,6 +1191,17 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         recorders.forEach { $0.refresh() }
         clickCheckbox.state = Prefs.clickAfterJump ? .on : .off
         backfillCheckbox.state = Prefs.fullScreenBackfill ? .on : .off
+        highlightCheckbox.state = Prefs.highlightPointer ? .on : .off
+        landingPopup.selectItem(at: PointerLanding.allCases.firstIndex(of: Prefs.pointerLanding) ?? 0)
+    }
+
+    @objc private func changeLanding(_ sender: NSPopUpButton) {
+        Prefs.pointerLanding = PointerLanding.allCases[max(sender.indexOfSelectedItem, 0)]
+        PointerMemory.shared.update()
+    }
+
+    @objc private func toggleHighlight(_ sender: NSButton) {
+        Prefs.highlightPointer = sender.state == .on
     }
 
     @objc private func toggleClick(_ sender: NSButton) {
@@ -1036,6 +1258,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         HotKeyManager.shared.installHandler()
         HotKeyManager.shared.registerAll()
+        PointerMemory.shared.update()
 
         _ = isTrusted(prompt: true)   // asks for Accessibility access on first launch
     }
@@ -1067,12 +1290,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                  action: #selector(menuDesktop), keyEquivalent: "")
         desktop.target = self
         menu.addItem(desktop)
-
-        let click = NSMenuItem(title: "Click after jumping", action: #selector(toggleClickAfterJump),
-                               keyEquivalent: "")
-        click.target = self
-        click.state = Prefs.clickAfterJump ? .on : .off
-        menu.addItem(click)
+        menu.addItem(.separator())
 
         let moveMenu = NSMenu()
         for (i, _) in sortedDisplays().enumerated() where i < 9 {
@@ -1091,15 +1309,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let moveItem = NSMenuItem(title: "Move focused window to", action: nil, keyEquivalent: "")
         moveItem.submenu = moveMenu
         menu.addItem(moveItem)
+        let identify = NSMenuItem(title: "Identify Displays", action: #selector(identifyDisplays), keyEquivalent: "")
+        identify.target = self
+        menu.addItem(identify)
         menu.addItem(.separator())
 
-        let shortcuts = NSMenuItem(title: "Shortcuts…", action: #selector(openSettings), keyEquivalent: ",")
-        shortcuts.target = self
-        menu.addItem(shortcuts)
+        let settingsItem = NSMenuItem(title: "Settings…", action: #selector(openSettings), keyEquivalent: ",")
+        settingsItem.target = self
+        menu.addItem(settingsItem)
 
-        if isTrusted(prompt: false) {
-            menu.addItem(withTitle: "Accessibility access: granted", action: nil, keyEquivalent: "").isEnabled = false
-        } else {
+        if !isTrusted(prompt: false) {
             let item = NSMenuItem(title: "Grant Accessibility access (needed to focus windows)…",
                                   action: #selector(openAccessibilitySettings), keyEquivalent: "")
             item.target = self
@@ -1121,10 +1340,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func menuPrevious() { jump(by: -1) }
     @objc func menuDesktop() { goToDesktop() }
     @objc func menuMoveWindow(_ sender: NSMenuItem) { moveFocusedWindow(toIndex: sender.tag) }
-    @objc func toggleClickAfterJump() {
-        Prefs.clickAfterJump.toggle()
-        settings.refreshAll()
-    }
+    @objc func identifyDisplays() { DisplayIdentifier.show() }
     @objc func toggleFullScreenBackfill() {
         Prefs.fullScreenBackfill.toggle()
         settings.refreshAll()
